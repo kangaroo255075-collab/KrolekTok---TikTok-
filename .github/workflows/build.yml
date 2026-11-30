@@ -1,4 +1,4 @@
-name: Build KrolekMusic-Android-23MB APK (Complete Pipeline)
+name: Build Android APK from Repository ZIP
 
 on:
   push:
@@ -17,6 +17,11 @@ on:
       - "master"
   workflow_dispatch:
     inputs:
+      archive_name:
+        description: "Optional specific ZIP filename or glob pattern (leave empty to auto-detect)"
+        required: false
+        default: ""
+        type: string
       build_release_unsigned:
         description: "Also assemble unsigned Release APK"
         required: false
@@ -27,8 +32,8 @@ on:
         required: false
         default: false
         type: boolean
-      dump_full_main_activity:
-        description: "Print numbered lines of MainActivity.kt in logs for inspection"
+      dump_source_files:
+        description: "Print numbered lines of Kotlin source files in logs for inspection"
         required: false
         default: true
         type: boolean
@@ -43,10 +48,8 @@ concurrency:
 env:
   JAVA_VERSION: "17"
   JAVA_DISTRIBUTION: "temurin"
-  ARCHIVE_PATTERN: "KrolekMusic-Android-23MB*.zip"
+  DEFAULT_ARCHIVE_PATTERN: "*Krolek*.zip"
   UNPACK_ROOT: "_unpacked"
-  EXPECTED_MODULE_NAME: "KrolekMusic"
-  PACKAGE_NAMESPACE_PATH: "app/src/main/java/com/krolekmusic/app"
   GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8"
 
 jobs:
@@ -61,7 +64,7 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: 2. Locate KrolekMusic-Android-23MB archive
+      - name: 2. Locate ZIP archive in repository
         id: locate_archive
         shell: bash
         run: |
@@ -71,10 +74,24 @@ jobs:
           echo "Runner OS: $(uname -a)"
           ls -la
 
-          ZIP_PATH="$(find . -maxdepth 3 -type f -name "${ARCHIVE_PATTERN}" | sort | head -n 1)"
+          CUSTOM_PATTERN="${{ inputs.archive_name }}"
+          ZIP_PATH=""
+
+          if [ -n "${CUSTOM_PATTERN}" ]; then
+            ZIP_PATH="$(find . -maxdepth 4 -type f -name "${CUSTOM_PATTERN}" | sort | head -n 1 || true)"
+          fi
+
           if [ -z "${ZIP_PATH}" ]; then
-            echo "::error::Archive matching '${ARCHIVE_PATTERN}' was not found in repository."
-            find . -maxdepth 3 -not -path '*/.*'
+            ZIP_PATH="$(find . -maxdepth 4 -type f -name "${DEFAULT_ARCHIVE_PATTERN}" | sort | head -n 1 || true)"
+          fi
+
+          if [ -z "${ZIP_PATH}" ]; then
+            ZIP_PATH="$(find . -maxdepth 4 -type f -name "*.zip" | sort | head -n 1 || true)"
+          fi
+
+          if [ -z "${ZIP_PATH}" ]; then
+            echo "::error::No ZIP archive found in repository."
+            find . -maxdepth 4 -not -path '*/.*'
             exit 1
           fi
 
@@ -116,7 +133,7 @@ jobs:
       - name: 5. Set up Gradle build system
         uses: gradle/actions/setup-gradle@v4
 
-      - name: 6. Unpack archive and validate project file tree
+      - name: 6. Unpack archive and locate Android project root
         id: unpack_project
         shell: bash
         run: |
@@ -128,17 +145,24 @@ jobs:
           unzip -oq "${ZIP_PATH}" -d "${UNPACK_ROOT}"
 
           echo "=== Extracted Directory Tree ==="
-          find "${UNPACK_ROOT}" -maxdepth 6 | sort
+          find "${UNPACK_ROOT}" -maxdepth 7 | sort
 
-          if [ -d "${UNPACK_ROOT}/${EXPECTED_MODULE_NAME}" ]; then
-            PROJECT_DIR="${UNPACK_ROOT}/${EXPECTED_MODULE_NAME}"
+          # Prefer directory containing settings.gradle(.kts) or app/build.gradle(.kts)
+          FOUND_SETTINGS="$(find "${UNPACK_ROOT}" -maxdepth 5 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | sort | head -n 1 || true)"
+          if [ -n "${FOUND_SETTINGS}" ]; then
+            PROJECT_DIR="$(dirname "${FOUND_SETTINGS}")"
           else
-            FOUND_BUILD="$(find "${UNPACK_ROOT}" -maxdepth 4 \( -name "build.gradle.kts" -o -name "build.gradle" -o -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1)"
-            if [ -z "${FOUND_BUILD}" ]; then
-              echo "::error::No Gradle build or settings files found inside ${ZIP_PATH}"
-              exit 1
+            FOUND_APP_GRADLE="$(find "${UNPACK_ROOT}" -maxdepth 6 -path "*/app/build.gradle*" | sort | head -n 1 || true)"
+            if [ -n "${FOUND_APP_GRADLE}" ]; then
+              PROJECT_DIR="$(cd "$(dirname "${FOUND_APP_GRADLE}")/.." && pwd)"
+            else
+              FOUND_BUILD="$(find "${UNPACK_ROOT}" -maxdepth 5 \( -name "build.gradle.kts" -o -name "build.gradle" \) | sort | head -n 1 || true)"
+              if [ -z "${FOUND_BUILD}" ]; then
+                echo "::error::No Gradle build or settings files found inside ${ZIP_PATH}"
+                exit 1
+              fi
+              PROJECT_DIR="$(dirname "${FOUND_BUILD}")"
             fi
-            PROJECT_DIR="$(dirname "${FOUND_BUILD}")"
           fi
 
           echo "Resolved PROJECT_DIR=${PROJECT_DIR}"
@@ -159,8 +183,9 @@ jobs:
           import re
 
           project_dir = Path(os.environ["PROJECT_DIR"])
-          for gradle_file in [project_dir / "app" / "build.gradle.kts", project_dir / "build.gradle.kts"]:
-              if not gradle_file.exists():
+          gradle_files = list(project_dir.rglob("*.gradle.kts")) + list(project_dir.rglob("*.gradle"))
+          for gradle_file in gradle_files:
+              if "/build/" in str(gradle_file) or "/.gradle/" in str(gradle_file):
                   continue
               text = gradle_file.read_text(encoding="utf-8")
               updated = text
@@ -180,147 +205,46 @@ jobs:
           EOF
           python3 /tmp/align_jvm_17.py
 
-      - name: 8. Inspect and auto-fix Icon() call in MainActivity.kt around 108:590
+      - name: 8. Inspect and auto-fix common Icon() overload mismatches in Kotlin sources
         shell: bash
         run: |
           set -euo pipefail
-          cat <<'EOF' > /tmp/patch_main_activity_icon.py
+          cat <<'EOF' > /tmp/patch_kotlin_icons.py
           from pathlib import Path
           import os
           import re
 
-          main_kt = Path(os.environ["PROJECT_DIR"]) / os.environ["PACKAGE_NAMESPACE_PATH"] / "MainActivity.kt"
-          if not main_kt.exists():
-              print(f"MainActivity.kt not found at {main_kt}")
-              raise SystemExit(0)
+          project_dir = Path(os.environ["PROJECT_DIR"])
+          kt_files = [
+              p for p in project_dir.rglob("*.kt")
+              if "/build/" not in str(p) and "/.gradle/" not in str(p)
+          ]
 
-          text = main_kt.read_text(encoding="utf-8")
-          lines = text.splitlines()
+          for kt_path in kt_files:
+              text = kt_path.read_text(encoding="utf-8")
+              if "Icon(" not in text:
+                  continue
 
-          print(f"Total lines in MainActivity.kt: {len(lines)}")
-          if len(lines) >= 108:
-              line108 = lines[107]
-              print(f"Line 108 length: {len(line108)}")
-              start = max(0, 589 - 180)
-              end = min(len(line108), 589 + 180)
-              print(f"=== Line 108 slice [{start}:{end}] BEFORE patch ===")
-              print(line108[start:end])
+              updated = text
+              if "R.drawable." in updated and "painterResource" not in updated:
+                  updated = re.sub(
+                      r'\bIcon\(\s*(R\.drawable\.[A-Za-z0-9_]+)\s*,',
+                      r'Icon(painter = painterResource(\1),',
+                      updated
+                  )
+                  if updated != text and "import androidx.compose.ui.res.painterResource" not in updated:
+                      updated = re.sub(
+                          r'(package [^\n]+\n)',
+                          r'\1import androidx.compose.ui.res.painterResource\n',
+                          updated,
+                          count=1
+                      )
 
-              icon_pos = line108.find("Icon(", max(0, 589 - 80))
-              if icon_pos == -1:
-                  icon_pos = line108.rfind("Icon(", 0, 600)
-
-              if icon_pos != -1:
-                  open_paren = line108.find("(", icon_pos)
-                  depth = 0
-                  end_paren = -1
-                  in_str = False
-                  esc = False
-                  for i in range(open_paren, len(line108)):
-                      ch = line108[i]
-                      if esc:
-                          esc = False
-                          continue
-                      if ch == "\\":
-                          esc = True
-                          continue
-                      if ch == '"':
-                          in_str = not in_str
-                          continue
-                      if not in_str:
-                          if ch == "(":
-                              depth += 1
-                          elif ch == ")":
-                              depth -= 1
-                              if depth == 0:
-                                  end_paren = i
-                                  break
-
-                  if end_paren != -1:
-                      exact_call = line108[icon_pos:end_paren + 1]
-                      print("=== EXACT CALL AT 108:590 ===")
-                      print(exact_call)
-
-                      args_str = line108[open_paren + 1:end_paren]
-                      args = []
-                      cur = []
-                      d = 0
-                      in_str = False
-                      esc = False
-                      for ch in args_str:
-                          if esc:
-                              cur.append(ch)
-                              esc = False
-                              continue
-                          if ch == "\\":
-                              cur.append(ch)
-                              esc = True
-                              continue
-                          if ch == '"':
-                              in_str = not in_str
-                              cur.append(ch)
-                              continue
-                          if not in_str:
-                              if ch in "([{":
-                                  d += 1
-                              elif ch in ")]}":
-                                  d -= 1
-                              elif ch == "," and d == 0:
-                                  args.append("".join(cur).strip())
-                                  cur = []
-                                  continue
-                          cur.append(ch)
-                      if cur:
-                          args.append("".join(cur).strip())
-
-                      print("=== PARSED ARGS ===")
-                      for n, a in enumerate(args):
-                          print(f"  arg[{n}]: {a}")
-
-                      if args:
-                          first = args[0]
-                          if "R.drawable." in first and "painterResource" not in first:
-                              raw_first = re.sub(r'^[a-zA-Z0-9_]+\s*=\s*', '', first)
-                              args[0] = f"painter = painterResource({raw_first})"
-                              if "painterResource" not in text:
-                                  text = re.sub(r'(package [^\n]+\n)', r'\1import androidx.compose.ui.res.painterResource\n', text, count=1)
-                                  lines = text.splitlines()
-                                  line108 = lines[107]
-
-                          if len(args) >= 2 and "=" not in args[1]:
-                              second = args[1]
-                              if second != "null" and not second.startswith('"'):
-                                  if any(k in second for k in ("Color", "colorScheme", "0x", "tint")):
-                                      args[1] = f"contentDescription = null, tint = {second}"
-                                  else:
-                                      args[1] = f"contentDescription = null, modifier = {second}"
-
-                          if len(args) >= 3 and "=" not in args[2]:
-                              third = args[2]
-                              if any(k in third for k in ("Color", "colorScheme", "0x")):
-                                  args[2] = f"tint = {third}"
-
-                          raw0 = re.sub(r'^[a-zA-Z0-9_]+\s*=\s*', '', args[0])
-                          if raw0.startswith('"') or raw0.isdigit():
-                              args[0] = "imageVector = Icons.Rounded.MusicNote"
-                              if "Icons" not in text:
-                                  text = re.sub(
-                                      r'(package [^\n]+\n)',
-                                      r'\1import androidx.compose.material.icons.Icons\nimport androidx.compose.material.icons.rounded.MusicNote\n',
-                                      text,
-                                      count=1
-                                  )
-                                  lines = text.splitlines()
-                                  line108 = lines[107]
-
-                      rebuilt_call = f"Icon({', '.join(args)})"
-                      print("=== REBUILT CALL ===")
-                      print(rebuilt_call)
-
-                      lines[107] = line108[:icon_pos] + rebuilt_call + line108[end_paren + 1:]
-                      main_kt.write_text("\n".join(lines) + "\n", encoding="utf-8")
+              if updated != text:
+                  kt_path.write_text(updated, encoding="utf-8")
+                  print(f"Patched Icon(R.drawable.*) calls in {kt_path}")
           EOF
-          python3 /tmp/patch_main_activity_icon.py
+          python3 /tmp/patch_kotlin_icons.py
 
       - name: 9. Inspect Gradle configuration, Manifest, Assets, and Sources
         shell: bash
@@ -338,31 +262,31 @@ jobs:
           cat build.gradle.kts 2>/dev/null || cat build.gradle 2>/dev/null || echo "No root build.gradle found"
 
           echo "=== App module build.gradle(.kts) ==="
-          cat app/build.gradle.kts 2>/dev/null || cat app/build.gradle 2>/dev/null || echo "No app build.gradle found"
+          find . -maxdepth 4 -name "build.gradle*" -not -path "*/build/*" -exec head -n 200 {} +
 
           echo "=== gradle.properties ==="
           cat gradle.properties 2>/dev/null || echo "No gradle.properties found"
 
           echo "=== AndroidManifest.xml ==="
-          cat app/src/main/AndroidManifest.xml 2>/dev/null || echo "No AndroidManifest.xml found"
+          find . -maxdepth 6 -name "AndroidManifest.xml" -not -path "*/build/*" -exec head -n 200 {} +
 
-          echo "=== Assets (demo_music & resources) ==="
-          find app/src/main/assets -type f 2>/dev/null | sort || true
-          find app/src/main/res -type f 2>/dev/null | sort || true
+          echo "=== Assets & Resources ==="
+          find . -path "*/src/main/assets/*" -type f 2>/dev/null | sort || true
+          find . -path "*/src/main/res/*" -type f 2>/dev/null | sort || true
 
           echo "=== Kotlin source files ==="
-          find app/src/main/java -type f -name "*.kt" | sort
+          find . -path "*/src/main/*.kt" -o -path "*/src/main/*/*.kt" -o -path "*/src/main/*/*/*.kt" -o -path "*/src/main/*/*/*/*.kt" -o -path "*/src/main/*/*/*/*/*.kt" -o -path "*/src/main/*/*/*/*/*/*.kt" | sort
 
-      - name: 10. Optional dump of MainActivity.kt (if enabled)
-        if: ${{ inputs.dump_full_main_activity != false }}
+      - name: 10. Optional dump of Kotlin source files (if enabled)
+        if: ${{ inputs.dump_source_files != false }}
         shell: bash
         run: |
           set -euo pipefail
-          MAIN_KT="${PROJECT_DIR}/${PACKAGE_NAMESPACE_PATH}/MainActivity.kt"
-          if [ -f "${MAIN_KT}" ]; then
-            echo "=== MainActivity.kt (lines 1-140) ==="
-            nl -ba "${MAIN_KT}" | sed -n '1,140p'
-          fi
+          cd "${PROJECT_DIR}"
+          while IFS= read -r kt_file; do
+            echo "=== ${kt_file} ==="
+            nl -ba "${kt_file}" | sed -n '1,200p'
+          done < <(find . -name "*.kt" -not -path "*/build/*" -not -path "*/.gradle/*" | sort)
 
       - name: 11. Run optional Android Lint static analysis
         if: ${{ inputs.run_lint_checks == true }}
@@ -408,7 +332,7 @@ jobs:
           fi
 
           echo "=== Debug APK Outputs ==="
-          find app/build/outputs/apk/debug -type f -name "*.apk" -exec ls -lh {} +
+          find . -path "*/outputs/apk/debug/*.apk" -type f -exec ls -lh {} +
 
       - name: 13. Assemble Unsigned Release APK (if enabled)
         if: ${{ inputs.build_release_unsigned != false }}
@@ -432,7 +356,7 @@ jobs:
           ${GRADLE_CMD} assembleRelease --no-daemon --console=plain 2>&1 | tee "${RELEASE_LOG}"
 
           echo "=== Release APK Outputs (if generated) ==="
-          find app/build/outputs/apk/release -type f -name "*.apk" -exec ls -lh {} + || true
+          find . -path "*/outputs/apk/release/*.apk" -type f -exec ls -lh {} + || true
 
       - name: 14. Verify generated APK package with aapt2 & sha256sum
         shell: bash
@@ -440,7 +364,7 @@ jobs:
           set -euo pipefail
           cd "${PROJECT_DIR}"
 
-          DEBUG_APK="$(find app/build/outputs/apk/debug -type f -name "*.apk" | head -n 1)"
+          DEBUG_APK="$(find . -path "*/outputs/apk/debug/*.apk" -type f | head -n 1)"
           if [ -z "${DEBUG_APK}" ]; then
             echo "::error::No Debug APK found after build!"
             exit 1
@@ -459,26 +383,26 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: KrolekMusic-23MB-build-logs
+          name: KrolekTok-build-logs
           path: |
             ${{ env.PROJECT_DIR }}/build-logs/*.log
-            ${{ env.PROJECT_DIR }}/app/build/reports/**
+            ${{ env.PROJECT_DIR }}/**/build/reports/**
           if-no-files-found: ignore
 
       - name: 16. Upload Debug APK artifact
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: KrolekMusic-debug-apk
+          name: KrolekTok-debug-apk
           path: |
-            ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+            ${{ env.PROJECT_DIR }}/**/outputs/apk/debug/*.apk
           if-no-files-found: error
 
       - name: 17. Upload Unsigned Release APK artifact (if built)
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: KrolekMusic-release-unsigned-apk
+          name: KrolekTok-release-unsigned-apk
           path: |
-            ${{ env.PROJECT_DIR }}/app/build/outputs/apk/release/*.apk
+            ${{ env.PROJECT_DIR }}/**/outputs/apk/release/*.apk
           if-no-files-found: ignore
