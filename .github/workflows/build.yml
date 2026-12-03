@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 60
     env:
       LLAMA_TAG: b6500
-      MODEL_URL: https://huggingface.co/unsloth/gemma-3-270m-it-GGUF/resolve/main/gemma-3-270m-it-Q2_K.gguf
+      MODEL_URL: https://huggingface.co/unsloth/gemma-3-270m-it-GGUF/resolve/main/gemma-3-270m-it-Q8_0.gguf
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
     steps:
@@ -30,6 +30,14 @@ jobs:
           S=$(find _proj -name settings.gradle.kts | head -n1)
           if [ -z "$S" ]; then echo "::error::В zip нет settings.gradle.kts"; exit 1; fi
           echo "ROOT=$(dirname "$S")" >> "$GITHUB_ENV"
+
+      - name: Proxy settings
+        env:
+          PROXY_URL: ${{ secrets.PROXY_URL }}
+          APP_TOKEN: ${{ secrets.APP_TOKEN }}
+        run: |
+          if [ -z "$PROXY_URL" ]; then echo "::error::Добавь секрет PROXY_URL (адрес твоего Worker)"; exit 1; fi
+          sed -i "s|__PROXY__|${PROXY_URL%/}|; s|__TOKEN__|$APP_TOKEN|" "$ROOT/app/src/main/assets/index.html"
 
       - uses: actions/setup-java@v4
         with:
