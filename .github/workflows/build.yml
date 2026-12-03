@@ -1,87 +1,29 @@
-name: Build APK from zip
 
+name: Build APK
 on:
   push:
     branches: [main, master]
   workflow_dispatch:
-
-permissions:
-  contents: write
-
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    env:
-      LLAMA_TAG: b6500
-      MODEL_URL: https://huggingface.co/unsloth/gemma-3-270m-it-GGUF/resolve/main/gemma-3-270m-it-Q8_0.gguf
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
-
     steps:
       - uses: actions/checkout@v4
-
-      - name: Unzip project
-        run: |
-          ZIP=$(ls ./*.zip 2>/dev/null | head -n1)
-          if [ -z "$ZIP" ]; then echo "::error::В корне репозитория нет zip-файла проекта"; exit 1; fi
-          echo "Распаковываю $ZIP"
-          mkdir -p _proj
-          unzip -q -o "$ZIP" -d _proj
-          S=$(find _proj -name settings.gradle.kts | head -n1)
-          if [ -z "$S" ]; then echo "::error::В zip нет settings.gradle.kts"; exit 1; fi
-          echo "ROOT=$(dirname "$S")" >> "$GITHUB_ENV"
-
-      - name: Proxy settings
-        env:
-          PROXY_URL: ${{ secrets.PROXY_URL }}
-          APP_TOKEN: ${{ secrets.APP_TOKEN }}
-        run: |
-          if [ -z "$PROXY_URL" ]; then echo "::error::Добавь секрет PROXY_URL (адрес твоего Worker)"; exit 1; fi
-          sed -i "s|__PROXY__|${PROXY_URL%/}|; s|__TOKEN__|$APP_TOKEN|" "$ROOT/app/src/main/assets/index.html"
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
-      - name: Android SDK and NDK
+      - name: Android SDK
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264" "cmake;3.22.1"
-
-      - name: Download llama.cpp
-        run: git clone --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp "$ROOT/app/src/main/cpp/llama.cpp"
-
-      - name: Download model
-        run: |
-          mkdir -p "$ROOT/app/src/main/assets"
-          if [ -n "$HF_TOKEN" ]; then AUTH="Authorization: Bearer $HF_TOKEN"; else AUTH="X-None: 1"; fi
-          curl -L --fail --retry 3 -H "$AUTH" -o "$ROOT/app/src/main/assets/model.gguf" "$MODEL_URL"
-          ls -l "$ROOT/app/src/main/assets/model.gguf"
-          test "$(stat -c%s "$ROOT/app/src/main/assets/model.gguf")" -gt 100000000
-
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-
-      - name: Build APK
-        run: gradle assembleRelease -p "$ROOT" --no-daemon --stacktrace
-
-      - name: Collect APK
-        run: |
-          mkdir -p out
-          cp "$ROOT/app/build/outputs/apk/release/app-release.apk" out/KrolekGPT.apk
-          ls -l out
-
+      - name: Build
+        run: gradle assembleRelease --no-daemon --stacktrace
       - uses: actions/upload-artifact@v4
         with:
           name: KrolekGPT-apk
-          path: out/KrolekGPT.apk
-
-      - name: Publish release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: build-${{ github.run_number }}
-          name: KrolekGPT build ${{ github.run_number }}
-          files: out/KrolekGPT.apk
-          make_latest: true
+          path: app/build/outputs/apk/release/app-release.apk
