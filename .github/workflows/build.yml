@@ -1,5 +1,5 @@
 
-name: Build APK
+name: Build KrolekGPT APK
 
 on:
   workflow_dispatch:
@@ -9,39 +9,55 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Find Android project
-        id: project
+      - name: Unpack Android project
         run: |
-          FILE=$(find . -type f \( -name settings.gradle -o -name settings.gradle.kts \) | head -n 1)
-          if [ -z "$FILE" ]; then
-            echo "Gradle project not found!"
-            echo "Repository files:"
-            find . -maxdepth 4 -type f | sort | head -200
+          ZIP=$(find . -maxdepth 2 -name "KrolekGPT-Android-MiMoIcon.zip" | head -n 1)
+
+          if [ -z "$ZIP" ]; then
+            echo "KrolekGPT ZIP archive not found!"
+            ls -la
             exit 1
           fi
-          DIR=$(dirname "$FILE")
-          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
-          echo "Found project: $DIR"
 
-      - uses: actions/setup-java@v4
+          mkdir -p android-project
+          unzip -q "$ZIP" -d android-project
+
+          echo "Project files:"
+          find android-project -maxdepth 3 -type f | sort | head -100
+
+          test -f android-project/settings.gradle.kts
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: gradle/actions/setup-gradle@v4
+      - name: Setup Android SDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-34" \
+            "build-tools;34.0.0"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
 
       - name: Build APK
-        working-directory: ${{ steps.project.outputs.dir }}
-        run: gradle assembleDebug --no-daemon --stacktrace
+        working-directory: android-project
+        run: gradle assembleRelease --no-daemon --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: KrolekTok-APK
-          path: '**/build/outputs/apk/debug/*.apk'
+          name: KrolekGPT-APK
+          path: android-project/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
