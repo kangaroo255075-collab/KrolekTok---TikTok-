@@ -1,408 +1,79 @@
-name: Build Android APK from Repository ZIP
+name: Build APK from zip
 
 on:
   push:
-    branches:
-      - "main"
-      - "master"
-    paths:
-      - "**/*.zip"
-      - "**/*.kt"
-      - "**/*.kts"
-      - "**/*.xml"
-      - ".github/workflows/build.yml"
-  pull_request:
-    branches:
-      - "main"
-      - "master"
+    branches: [main, master]
   workflow_dispatch:
-    inputs:
-      archive_name:
-        description: "Optional specific ZIP filename or glob pattern (leave empty to auto-detect)"
-        required: false
-        default: ""
-        type: string
-      build_release_unsigned:
-        description: "Also assemble unsigned Release APK"
-        required: false
-        default: true
-        type: boolean
-      run_lint_checks:
-        description: "Run Android Lint checks before APK packaging"
-        required: false
-        default: false
-        type: boolean
-      dump_source_files:
-        description: "Print numbered lines of Kotlin source files in logs for inspection"
-        required: false
-        default: true
-        type: boolean
 
 permissions:
-  contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  JAVA_VERSION: "17"
-  JAVA_DISTRIBUTION: "temurin"
-  DEFAULT_ARCHIVE_PATTERN: "*Krolek*.zip"
-  UNPACK_ROOT: "_unpacked"
-  GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8"
+  contents: write
 
 jobs:
-  validate-and-build-apk:
-    name: Unpack, Patch, Verify & Assemble APK
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
+    env:
+      LLAMA_TAG: b6500
+      MODEL_URL: https://huggingface.co/unsloth/gemma-3-270m-it-GGUF/resolve/main/gemma-3-270m-it-Q2_K.gguf
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
     steps:
-      - name: 1. Checkout repository contents
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+
+      - name: Unzip project
+        run: |
+          ZIP=$(ls ./*.zip 2>/dev/null | head -n1)
+          if [ -z "$ZIP" ]; then echo "::error::В корне репозитория нет zip-файла проекта"; exit 1; fi
+          echo "Распаковываю $ZIP"
+          mkdir -p _proj
+          unzip -q -o "$ZIP" -d _proj
+          S=$(find _proj -name settings.gradle.kts | head -n1)
+          if [ -z "$S" ]; then echo "::error::В zip нет settings.gradle.kts"; exit 1; fi
+          echo "ROOT=$(dirname "$S")" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
         with:
-          fetch-depth: 1
+          distribution: temurin
+          java-version: '17'
 
-      - name: 2. Locate ZIP archive in repository
-        id: locate_archive
-        shell: bash
+      - name: Android SDK and NDK
         run: |
-          set -euo pipefail
-          echo "=== Repository Workspace Info ==="
-          echo "Workspace directory: $(pwd)"
-          echo "Runner OS: $(uname -a)"
-          ls -la
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264" "cmake;3.22.1"
 
-          CUSTOM_PATTERN="${{ inputs.archive_name }}"
-          ZIP_PATH=""
+      - name: Download llama.cpp
+        run: git clone --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp "$ROOT/app/src/main/cpp/llama.cpp"
 
-          if [ -n "${CUSTOM_PATTERN}" ]; then
-            ZIP_PATH="$(find . -maxdepth 4 -type f -name "${CUSTOM_PATTERN}" | sort | head -n 1 || true)"
-          fi
+      - name: Download model
+        run: |
+          mkdir -p "$ROOT/app/src/main/assets"
+          if [ -n "$HF_TOKEN" ]; then AUTH="Authorization: Bearer $HF_TOKEN"; else AUTH="X-None: 1"; fi
+          curl -L --fail --retry 3 -H "$AUTH" -o "$ROOT/app/src/main/assets/model.gguf" "$MODEL_URL"
+          ls -l "$ROOT/app/src/main/assets/model.gguf"
+          test "$(stat -c%s "$ROOT/app/src/main/assets/model.gguf")" -gt 100000000
 
-          if [ -z "${ZIP_PATH}" ]; then
-            ZIP_PATH="$(find . -maxdepth 4 -type f -name "${DEFAULT_ARCHIVE_PATTERN}" | sort | head -n 1 || true)"
-          fi
-
-          if [ -z "${ZIP_PATH}" ]; then
-            ZIP_PATH="$(find . -maxdepth 4 -type f -name "*.zip" | sort | head -n 1 || true)"
-          fi
-
-          if [ -z "${ZIP_PATH}" ]; then
-            echo "::error::No ZIP archive found in repository."
-            find . -maxdepth 4 -not -path '*/.*'
-            exit 1
-          fi
-
-          ZIP_SIZE_BYTES="$(wc -c < "${ZIP_PATH}" | tr -d ' ')"
-          echo "Found archive: ${ZIP_PATH} (${ZIP_SIZE_BYTES} bytes)"
-          echo "zip_path=${ZIP_PATH}" >> "$GITHUB_OUTPUT"
-          echo "ZIP_PATH=${ZIP_PATH}" >> "$GITHUB_ENV"
-
-      - name: 3. Set up Java Development Kit (JDK 17 Temurin)
-        uses: actions/setup-java@v5
+      - uses: gradle/actions/setup-gradle@v4
         with:
-          java-version: ${{ env.JAVA_VERSION }}
-          distribution: ${{ env.JAVA_DISTRIBUTION }}
+          gradle-version: '8.9'
 
-      - name: 4. Verify Java and preinstalled Android SDK environment
-        id: verify_sdk
-        shell: bash
+      - name: Build APK
+        run: gradle assembleRelease -p "$ROOT" --no-daemon --stacktrace
+
+      - name: Collect APK
         run: |
-          set -euo pipefail
-          echo "=== Java Version ==="
-          java -version
+          mkdir -p out
+          cp "$ROOT/app/build/outputs/apk/release/app-release.apk" out/KrolekGPT.apk
+          ls -l out
 
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          if [ ! -d "${SDK_ROOT}" ]; then
-            echo "::error::Android SDK directory not found at ${SDK_ROOT}"
-            exit 1
-          fi
-
-          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
-          echo "sdk_root=${SDK_ROOT}" >> "$GITHUB_OUTPUT"
-
-          echo "=== Installed Android SDK Platforms ==="
-          ls -la "${SDK_ROOT}/platforms" || true
-
-          echo "=== Installed Android SDK Build-Tools ==="
-          ls -la "${SDK_ROOT}/build-tools" || true
-
-      - name: 5. Set up Gradle build system
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: 6. Unpack archive and locate Android project root
-        id: unpack_project
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf "${UNPACK_ROOT}"
-          mkdir -p "${UNPACK_ROOT}"
-
-          echo "Extracting ${ZIP_PATH} into ${UNPACK_ROOT}..."
-          unzip -oq "${ZIP_PATH}" -d "${UNPACK_ROOT}"
-
-          echo "=== Extracted Directory Tree ==="
-          find "${UNPACK_ROOT}" -maxdepth 7 | sort
-
-          # Prefer directory containing settings.gradle(.kts) or app/build.gradle(.kts)
-          FOUND_SETTINGS="$(find "${UNPACK_ROOT}" -maxdepth 5 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | sort | head -n 1 || true)"
-          if [ -n "${FOUND_SETTINGS}" ]; then
-            PROJECT_DIR="$(dirname "${FOUND_SETTINGS}")"
-          else
-            FOUND_APP_GRADLE="$(find "${UNPACK_ROOT}" -maxdepth 6 -path "*/app/build.gradle*" | sort | head -n 1 || true)"
-            if [ -n "${FOUND_APP_GRADLE}" ]; then
-              PROJECT_DIR="$(cd "$(dirname "${FOUND_APP_GRADLE}")/.." && pwd)"
-            else
-              FOUND_BUILD="$(find "${UNPACK_ROOT}" -maxdepth 5 \( -name "build.gradle.kts" -o -name "build.gradle" \) | sort | head -n 1 || true)"
-              if [ -z "${FOUND_BUILD}" ]; then
-                echo "::error::No Gradle build or settings files found inside ${ZIP_PATH}"
-                exit 1
-              fi
-              PROJECT_DIR="$(dirname "${FOUND_BUILD}")"
-            fi
-          fi
-
-          echo "Resolved PROJECT_DIR=${PROJECT_DIR}"
-          echo "PROJECT_DIR=${PROJECT_DIR}" >> "$GITHUB_ENV"
-          echo "project_dir=${PROJECT_DIR}" >> "$GITHUB_OUTPUT"
-
-          echo "=== Generating local.properties for Android SDK ==="
-          printf "sdk.dir=%s\n" "${ANDROID_HOME}" > "${PROJECT_DIR}/local.properties"
-          cat "${PROJECT_DIR}/local.properties"
-
-      - name: 7. Align Java and Kotlin JVM target to 17 in Gradle scripts
-        shell: bash
-        run: |
-          set -euo pipefail
-          cat <<'EOF' > /tmp/align_jvm_17.py
-          from pathlib import Path
-          import os
-          import re
-
-          project_dir = Path(os.environ["PROJECT_DIR"])
-          gradle_files = list(project_dir.rglob("*.gradle.kts")) + list(project_dir.rglob("*.gradle"))
-          for gradle_file in gradle_files:
-              if "/build/" in str(gradle_file) or "/.gradle/" in str(gradle_file):
-                  continue
-              text = gradle_file.read_text(encoding="utf-8")
-              updated = text
-
-              updated = re.sub(r'JavaVersion\.VERSION_1_[89]', 'JavaVersion.VERSION_17', updated)
-              updated = re.sub(r'JavaVersion\.VERSION_11', 'JavaVersion.VERSION_17', updated)
-              updated = re.sub(r'jvmTarget\s*=\s*"(1\.8|8|11)"', 'jvmTarget = "17"', updated)
-
-              if gradle_file.name == "build.gradle.kts" and gradle_file.parent.name == "app":
-                  if "compileOptions" not in updated and "android {" in updated:
-                      compile_block = "\n    compileOptions {\n        sourceCompatibility = JavaVersion.VERSION_17\n        targetCompatibility = JavaVersion.VERSION_17\n    }\n"
-                      updated = re.sub(r'(android\s*\{)', r'\1' + compile_block, updated, count=1)
-
-              if updated != text:
-                  gradle_file.write_text(updated, encoding="utf-8")
-                  print(f"Updated JVM target settings in {gradle_file}")
-          EOF
-          python3 /tmp/align_jvm_17.py
-
-      - name: 8. Inspect and auto-fix common Icon() overload mismatches in Kotlin sources
-        shell: bash
-        run: |
-          set -euo pipefail
-          cat <<'EOF' > /tmp/patch_kotlin_icons.py
-          from pathlib import Path
-          import os
-          import re
-
-          project_dir = Path(os.environ["PROJECT_DIR"])
-          kt_files = [
-              p for p in project_dir.rglob("*.kt")
-              if "/build/" not in str(p) and "/.gradle/" not in str(p)
-          ]
-
-          for kt_path in kt_files:
-              text = kt_path.read_text(encoding="utf-8")
-              if "Icon(" not in text:
-                  continue
-
-              updated = text
-              if "R.drawable." in updated and "painterResource" not in updated:
-                  updated = re.sub(
-                      r'\bIcon\(\s*(R\.drawable\.[A-Za-z0-9_]+)\s*,',
-                      r'Icon(painter = painterResource(\1),',
-                      updated
-                  )
-                  if updated != text and "import androidx.compose.ui.res.painterResource" not in updated:
-                      updated = re.sub(
-                          r'(package [^\n]+\n)',
-                          r'\1import androidx.compose.ui.res.painterResource\n',
-                          updated,
-                          count=1
-                      )
-
-              if updated != text:
-                  kt_path.write_text(updated, encoding="utf-8")
-                  print(f"Patched Icon(R.drawable.*) calls in {kt_path}")
-          EOF
-          python3 /tmp/patch_kotlin_icons.py
-
-      - name: 9. Inspect Gradle configuration, Manifest, Assets, and Sources
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "${PROJECT_DIR}"
-
-          echo "=== README.md ==="
-          cat README.md 2>/dev/null || echo "No README.md found"
-
-          echo "=== Root settings.gradle(.kts) ==="
-          cat settings.gradle.kts 2>/dev/null || cat settings.gradle 2>/dev/null || echo "No settings.gradle found"
-
-          echo "=== Root build.gradle(.kts) ==="
-          cat build.gradle.kts 2>/dev/null || cat build.gradle 2>/dev/null || echo "No root build.gradle found"
-
-          echo "=== App module build.gradle(.kts) ==="
-          find . -maxdepth 4 -name "build.gradle*" -not -path "*/build/*" -exec head -n 200 {} +
-
-          echo "=== gradle.properties ==="
-          cat gradle.properties 2>/dev/null || echo "No gradle.properties found"
-
-          echo "=== AndroidManifest.xml ==="
-          find . -maxdepth 6 -name "AndroidManifest.xml" -not -path "*/build/*" -exec head -n 200 {} +
-
-          echo "=== Assets & Resources ==="
-          find . -path "*/src/main/assets/*" -type f 2>/dev/null | sort || true
-          find . -path "*/src/main/res/*" -type f 2>/dev/null | sort || true
-
-          echo "=== Kotlin source files ==="
-          find . -path "*/src/main/*.kt" -o -path "*/src/main/*/*.kt" -o -path "*/src/main/*/*/*.kt" -o -path "*/src/main/*/*/*/*.kt" -o -path "*/src/main/*/*/*/*/*.kt" -o -path "*/src/main/*/*/*/*/*/*.kt" | sort
-
-      - name: 10. Optional dump of Kotlin source files (if enabled)
-        if: ${{ inputs.dump_source_files != false }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "${PROJECT_DIR}"
-          while IFS= read -r kt_file; do
-            echo "=== ${kt_file} ==="
-            nl -ba "${kt_file}" | sed -n '1,200p'
-          done < <(find . -name "*.kt" -not -path "*/build/*" -not -path "*/.gradle/*" | sort)
-
-      - name: 11. Run optional Android Lint static analysis
-        if: ${{ inputs.run_lint_checks == true }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "${PROJECT_DIR}"
-          if [ -f "./gradlew" ]; then
-            chmod +x ./gradlew
-            ./gradlew lintDebug --no-daemon --console=plain || true
-          else
-            gradle lintDebug --no-daemon --console=plain || true
-          fi
-
-      - name: 12. Assemble Debug APK
-        id: build_debug
-        shell: bash
-        run: |
-          set -o pipefail
-          cd "${PROJECT_DIR}"
-
-          mkdir -p build-logs
-          DEBUG_LOG="build-logs/assemble-debug.log"
-
-          if [ -f "./gradlew" ]; then
-            chmod +x ./gradlew
-            GRADLE_CMD="./gradlew"
-          else
-            GRADLE_CMD="gradle"
-          fi
-
-          echo "Running ${GRADLE_CMD} assembleDebug..."
-          ${GRADLE_CMD} assembleDebug --no-daemon --console=plain 2>&1 | tee "${DEBUG_LOG}"
-          EXIT_CODE=$?
-
-          if [ ${EXIT_CODE} -ne 0 ]; then
-            echo "::error::Debug APK compilation failed with exit code ${EXIT_CODE}"
-            echo "================ KOTLIN ERROR DETAILS ================"
-            grep -n -C 5 "e:" "${DEBUG_LOG}" | tail -n 100 || true
-            echo "================ GRADLE FAILURE SUMMARY ================"
-            awk '/FAILURE: Build failed with an exception\./{found=1} found{print}' "${DEBUG_LOG}" | head -n 40 || true
-            exit ${EXIT_CODE}
-          fi
-
-          echo "=== Debug APK Outputs ==="
-          find . -path "*/outputs/apk/debug/*.apk" -type f -exec ls -lh {} +
-
-      - name: 13. Assemble Unsigned Release APK (if enabled)
-        if: ${{ inputs.build_release_unsigned != false }}
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -o pipefail
-          cd "${PROJECT_DIR}"
-
-          mkdir -p build-logs
-          RELEASE_LOG="build-logs/assemble-release.log"
-
-          if [ -f "./gradlew" ]; then
-            chmod +x ./gradlew
-            GRADLE_CMD="./gradlew"
-          else
-            GRADLE_CMD="gradle"
-          fi
-
-          echo "Running ${GRADLE_CMD} assembleRelease..."
-          ${GRADLE_CMD} assembleRelease --no-daemon --console=plain 2>&1 | tee "${RELEASE_LOG}"
-
-          echo "=== Release APK Outputs (if generated) ==="
-          find . -path "*/outputs/apk/release/*.apk" -type f -exec ls -lh {} + || true
-
-      - name: 14. Verify generated APK package with aapt2 & sha256sum
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "${PROJECT_DIR}"
-
-          DEBUG_APK="$(find . -path "*/outputs/apk/debug/*.apk" -type f | head -n 1)"
-          if [ -z "${DEBUG_APK}" ]; then
-            echo "::error::No Debug APK found after build!"
-            exit 1
-          fi
-
-          echo "Verified Debug APK path: ${DEBUG_APK}"
-          sha256sum "${DEBUG_APK}"
-
-          BUILD_TOOLS_DIR="$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
-          if [ -n "${BUILD_TOOLS_DIR}" ] && [ -x "${BUILD_TOOLS_DIR}/aapt2" ]; then
-            echo "=== APK Badging Info (aapt2) ==="
-            "${BUILD_TOOLS_DIR}/aapt2" dump badging "${DEBUG_APK}" | head -n 25 || true
-          fi
-
-      - name: 15. Upload Build Logs on failure or completion
-        if: always()
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: KrolekTok-build-logs
-          path: |
-            ${{ env.PROJECT_DIR }}/build-logs/*.log
-            ${{ env.PROJECT_DIR }}/**/build/reports/**
-          if-no-files-found: ignore
+          name: KrolekGPT-apk
+          path: out/KrolekGPT.apk
 
-      - name: 16. Upload Debug APK artifact
-        if: success()
-        uses: actions/upload-artifact@v4
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
         with:
-          name: KrolekTok-debug-apk
-          path: |
-            ${{ env.PROJECT_DIR }}/**/outputs/apk/debug/*.apk
-          if-no-files-found: error
-
-      - name: 17. Upload Unsigned Release APK artifact (if built)
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: KrolekTok-release-unsigned-apk
-          path: |
-            ${{ env.PROJECT_DIR }}/**/outputs/apk/release/*.apk
-          if-no-files-found: ignore
+          tag_name: build-${{ github.run_number }}
+          name: KrolekGPT build ${{ github.run_number }}
+          files: out/KrolekGPT.apk
+          make_latest: true
