@@ -1,63 +1,84 @@
-
-name: Build KrolekGPT APK
-
+name: Build APK
 on:
-  workflow_dispatch:
   push:
     branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
+    env:
+      LLAMA_TAG: b6500
+      MODEL_URL: https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf
+      MODEL_URL_2: https://huggingface.co/bartowski/Qwen_Qwen3-1.7B-GGUF/resolve/main/Qwen_Qwen3-1.7B-Q4_K_M.gguf
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Unpack Android project
+      - name: Unzip project
         run: |
-          ZIP=$(find . -maxdepth 2 -name "KrolekGPT-Android-MiMoIcon.zip" | head -n 1)
+          ZIP=$(ls ./*.zip 2>/dev/null | head -n1)
+          if [ -z "$ZIP" ]; then echo "::error::В корне репозитория нет zip-файла проекта"; exit 1; fi
+          mkdir -p _proj
+          unzip -q -o "$ZIP" -d _proj
+          S=$(find _proj -name settings.gradle.kts | head -n1)
+          if [ -z "$S" ]; then echo "::error::В zip нет settings.gradle.kts"; exit 1; fi
+          echo "ROOT=$(dirname "$S")" >> "$GITHUB_ENV"
 
-          if [ -z "$ZIP" ]; then
-            echo "KrolekGPT ZIP archive not found!"
-            ls -la
-            exit 1
-          fi
-
-          mkdir -p android-project
-          unzip -q "$ZIP" -d android-project
-
-          echo "Project files:"
-          find android-project -maxdepth 3 -type f | sort | head -100
-
-          test -f android-project/settings.gradle.kts
-
-      - name: Setup Java
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
+      - name: Android SDK and NDK
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
-            "platforms;android-34" \
-            "build-tools;34.0.0"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264" "cmake;3.22.1"
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - name: Download llama.cpp
+        run: git clone --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp "$ROOT/app/src/main/cpp/llama.cpp"
+
+      - name: Download model
+        run: |
+          mkdir -p "$ROOT/app/src/main/assets"
+          OUT="$ROOT/app/src/main/assets/model.gguf"
+          if [ -n "$HF_TOKEN" ]; then AUTH="Authorization: Bearer $HF_TOKEN"; else AUTH="X-None: 1"; fi
+          ok=0
+          for u in "$MODEL_URL" "$MODEL_URL_2"; do
+            echo "Пробую $u"
+            if curl -L --fail --retry 3 -H "$AUTH" -o "$OUT" "$u"; then ok=1; break; fi
+          done
+          if [ "$ok" != 1 ]; then echo "::error::Не удалось скачать модель, проверь MODEL_URL"; exit 1; fi
+          ls -l "$OUT"
+          test "$(stat -c%s "$OUT")" -gt 100000000
+
+      - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
       - name: Build APK
-        working-directory: android-project
-        run: gradle assembleRelease --no-daemon --stacktrace
+        run: gradle assembleRelease -p "$ROOT" --no-daemon --stacktrace
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          cp "$ROOT/app/build/outputs/apk/release/app-release.apk" out/KrolekGPT.apk
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
         with:
-          name: KrolekGPT-APK
-          path: android-project/app/build/outputs/apk/release/app-release.apk
-          if-no-files-found: error
+          name: KrolekGPT-apk
+          path: out/KrolekGPT.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: KrolekGPT build ${{ github.run_number }}
+          files: out/KrolekGPT.apk
+          make_latest: true
